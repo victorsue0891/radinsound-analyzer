@@ -1,0 +1,12 @@
+# 資料夾（含 WAV 錄音與產出）
+20*/
+wav/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# OS
+Thumbs.db
+.DS_Store
