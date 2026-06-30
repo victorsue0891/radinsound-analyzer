@@ -1,6 +1,8 @@
 # 資料夾（含 WAV 錄音與產出）
 20*/
 wav/
+data/
+NTUAS/
 
 # Python
 __pycache__/

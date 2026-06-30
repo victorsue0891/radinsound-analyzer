@@ -6,15 +6,13 @@ rain-report CLI 工具 v2
 用法：
     python rain_report.py YYYYMMDD/
 
-從指定日期資料夾中讀取三個資料來源：
+從指定日期資料夾中讀取兩個資料來源：
     YYYYMMDD/RainSound/  — 聲學雨量計 WAV 錄音
     YYYYMMDD/NTUAS/      — 台大大氣觀測站資料 (YYYYMMDD.txt)
-    YYYYMMDD/CODIS/      — 中央氣象局 CODiS 資料 (YYYYMMDD.csv)
 
 產出（放在 YYYYMMDD/ 內）：
     rainsound.json  — 每小時雨滴偵測數（含覆蓋率）
     ntuas.json      — 每小時降雨量 (mm)
-    codis.json      — 每小時降雨量 (mm)
     report.html     — 互動式視覺化分析報告（含相關性分析與校正曲線）
 
 改進項目（v2）：
@@ -27,7 +25,6 @@ rain-report CLI 工具 v2
 """
 
 import argparse
-import csv
 import glob
 import json
 import os
@@ -79,10 +76,15 @@ def estimate_noise_floor(signal, sr, duration_sec=NOISE_FLOOR_SECONDS, window_co
 
 def analyze_wav(wav_path, lowcut=1000, highcut=6000, filter_order=4,
                 height_threshold=0.05, min_distance_ms=5, adaptive=True):
-    """分析單一 WAV 檔案，回傳偵測到的雨滴數、平均振幅、覆蓋率等。
+    """分析單一 WAV 檔案，回傳偵測到的雨滴波峰時間與振幅。
     
-    參數:
-        adaptive: 是否使用自適應閾值（基於噪音底限）
+    回傳 dict:
+        peak_times_sec: 每個 peak 在檔案內的秒數位置 (ndarray)
+        peak_amplitudes: 每個 peak 的振幅 (ndarray)
+        duration_sec: 檔案總時長
+        effective_threshold: 實際使用的閾值
+        noise_floor: 噪音底限
+        sr: 取樣率
     """
     try:
         sr, raw_signal = wavfile.read(wav_path)
@@ -108,18 +110,16 @@ def analyze_wav(wav_path, lowcut=1000, highcut=6000, filter_order=4,
         signal = signal[:, 0]
 
     duration_sec = len(signal) / sr
-    coverage_ratio = min(1.0, duration_sec / 3600.0)
 
     # 訊號太短（< 1 秒），無法有效分析
     if duration_sec < 1.0:
         return {
-            "count": 0,
-            "avg_amplitude": 0.0,
+            "peak_times_sec": np.array([]),
+            "peak_amplitudes": np.array([]),
             "duration_sec": round(duration_sec, 3),
-            "coverage_ratio": round(coverage_ratio, 4),
             "effective_threshold": height_threshold,
             "noise_floor": 0.0,
-            "insufficient": True,
+            "sr": sr,
         }
 
     # 帶通濾波
@@ -139,71 +139,156 @@ def analyze_wav(wav_path, lowcut=1000, highcut=6000, filter_order=4,
     min_distance_samples = max(1, int(sr * min_distance_ms / 1000.0))
     peaks, properties = find_peaks(envelope, height=effective_threshold, distance=min_distance_samples)
 
-    count = len(peaks)
-    avg_amplitude = float(np.mean(properties['peak_heights'])) if count > 0 else 0.0
+    # 將 peak 索引轉為秒數
+    peak_times_sec = peaks.astype(np.float64) / sr
+    peak_amplitudes = properties['peak_heights']
 
     return {
-        "count": count,
-        "avg_amplitude": round(avg_amplitude, 6),
+        "peak_times_sec": peak_times_sec,
+        "peak_amplitudes": peak_amplitudes,
         "duration_sec": round(duration_sec, 3),
-        "coverage_ratio": round(coverage_ratio, 4),
         "effective_threshold": round(effective_threshold, 6),
         "noise_floor": round(noise_floor, 6),
-        "insufficient": coverage_ratio < COVERAGE_THRESHOLD,
+        "sr": sr,
     }
+
+
+def _prev_date_str(date_str):
+    """回傳前一天的日期字串 (YYYYMMDD)。"""
+    from datetime import datetime, timedelta
+    dt = datetime.strptime(date_str, "%Y%m%d") - timedelta(days=1)
+    return dt.strftime("%Y%m%d")
 
 
 def parse_rainsound(folder_path, date_str, height_threshold=0.05, min_distance_ms=5):
     """解析 RainSound 資料夾，回傳每小時雨滴數列表（索引 0-23）。
     
     檔名格式: YYYYMMDD_HHMMSS.wav
-    小時 HH 直接作為索引（HH:00 開始的錄音覆蓋 HH:00–(HH+1):00 時段）
+    每個檔案約 1 小時，可能橫跨兩個整點時段。
+    依據 peak 的絕對時間戳將其分配到正確的小時桶。
+    覆蓋率按每小時實際覆蓋秒數計算。
+    
+    同時處理前一天的跨日錄音（如 YYYYMM(DD-1)_23*.wav），
+    將其跨入當天 00:00 之後的部分納入分析。
     """
-    wav_files = sorted(glob.glob(os.path.join(folder_path, f"{date_str}_*.wav")))
+    # 收集當天與前一天跨日的 WAV 檔
+    today_files = sorted(glob.glob(os.path.join(folder_path, f"{date_str}_*.wav")))
+    prev_date = _prev_date_str(date_str)
+    prev_files = sorted(glob.glob(os.path.join(folder_path, f"{prev_date}_*.wav")))
+    wav_files = prev_files + today_files
     if not wav_files:
         wav_files = sorted(glob.glob(os.path.join(folder_path, "*.wav")))
 
-    hourly_data = {}
+    # 每小時累加器
+    hourly_counts = [0] * 24          # 雨滴數
+    hourly_amplitudes = [[] for _ in range(24)]  # 振幅列表
+    hourly_coverage_sec = [0.0] * 24  # 覆蓋秒數
+    hourly_thresholds = [None] * 24   # 記錄使用的閾值
+    hourly_noise_floors = [None] * 24
+
     for wav_path in wav_files:
         fname = os.path.basename(wav_path)
         try:
-            hour = int(fname.split('_')[1][:2])
+            date_part = fname.split('_')[0]  # YYYYMMDD
+            time_part = fname.split('_')[1].split('.')[0]  # HHMMSS
+            file_hour = int(time_part[:2])
+            file_min = int(time_part[2:4])
+            file_sec_start = int(time_part[4:6])
         except (IndexError, ValueError):
             continue
+
+        # 計算此檔案相對於目標日期 00:00:00 的絕對起始秒數
+        # 前一天的檔案: offset = -(86400 - 當天秒數) → 負值
+        file_time_in_day = file_hour * 3600 + file_min * 60 + file_sec_start
+        if date_part == date_str:
+            file_start_abs = file_time_in_day
+        elif date_part == prev_date:
+            file_start_abs = file_time_in_day - 86400  # 前一天的秒數轉為負值
+        else:
+            continue  # 非當天或前一天的檔案，跳過
 
         print(f"  [RainSound] 分析 {fname} ...")
         result = analyze_wav(wav_path, height_threshold=height_threshold,
                            min_distance_ms=min_distance_ms)
-        
-        status = ""
-        if result["insufficient"]:
-            status = f" [!] 覆蓋率 {result['coverage_ratio']:.1%}"
-        
-        hourly_data[hour] = {
-            "hour": hour,
-            "drop_count": result["count"] if not result["insufficient"] else None,
-            "avg_amplitude": result["avg_amplitude"],
-            "duration_sec": result["duration_sec"],
-            "coverage_ratio": result["coverage_ratio"],
-            "effective_threshold": result["effective_threshold"],
-            "noise_floor": result["noise_floor"],
-            "insufficient": result["insufficient"],
-        }
-        print(f"    → {result['count']} 滴 | 閾值={result['effective_threshold']:.4f} | "
-              f"覆蓋={result['coverage_ratio']:.1%}{status}")
 
-    # 補齊 0-23 小時
+        duration_sec = result["duration_sec"]
+        file_end_abs = file_start_abs + duration_sec
+
+        # 若檔案完全在目標日期之前或之後，跳過
+        if file_end_abs <= 0 or file_start_abs >= 86400:
+            print(f"    → 跳過（不在目標日期範圍內）")
+            continue
+
+        # 將 peaks 依絕對時間分配到各小時（僅 0~86399 範圍）
+        peak_times = result["peak_times_sec"]
+        peak_amps = result["peak_amplitudes"]
+
+        for pt, pa in zip(peak_times, peak_amps):
+            abs_time = file_start_abs + pt
+            if abs_time < 0 or abs_time >= 86400:
+                continue  # 不在目標日期內
+            target_hour = int(abs_time // 3600)
+            if 0 <= target_hour <= 23:
+                hourly_counts[target_hour] += 1
+                hourly_amplitudes[target_hour].append(float(pa))
+
+        # 計算此檔案對各小時的覆蓋秒數（限定在 0~86400 範圍）
+        eff_start = max(0.0, file_start_abs)
+        eff_end = min(86400.0, file_end_abs)
+        start_hour = int(eff_start // 3600)
+        end_hour = int((eff_end - 0.001) // 3600)
+
+        for h in range(max(0, start_hour), min(24, end_hour + 1)):
+            hour_begin = h * 3600
+            hour_end = (h + 1) * 3600
+            overlap_start = max(eff_start, hour_begin)
+            overlap_end = min(eff_end, hour_end)
+            if overlap_end > overlap_start:
+                hourly_coverage_sec[h] += (overlap_end - overlap_start)
+
+            if hourly_thresholds[h] is None:
+                hourly_thresholds[h] = result["effective_threshold"]
+                hourly_noise_floors[h] = result["noise_floor"]
+
+        # 印出此檔案的統計
+        total_peaks_in_day = sum(1 for pt in peak_times
+                                 if 0 <= file_start_abs + pt < 86400)
+        h_from = max(0, start_hour)
+        h_to = min(23, end_hour)
+        label = "跨日" if date_part == prev_date else ""
+        print(f"    → {total_peaks_in_day} 滴 | 閾值={result['effective_threshold']:.4f} | "
+              f"時長={duration_sec:.0f}s | 覆蓋 hour {h_from}-{h_to} {label}")
+
+    # 組裝 0-23 小時輸出
     output = []
     for h in range(24):
-        if h in hourly_data:
-            output.append(hourly_data[h])
-        else:
-            output.append({
-                "hour": h, "drop_count": None, "avg_amplitude": None,
-                "duration_sec": None, "coverage_ratio": 0.0,
-                "effective_threshold": None, "noise_floor": None,
-                "insufficient": True,
-            })
+        coverage_ratio = round(min(1.0, hourly_coverage_sec[h] / 3600.0), 4)
+        insufficient = coverage_ratio < COVERAGE_THRESHOLD
+        count = hourly_counts[h]
+        amps = hourly_amplitudes[h]
+        avg_amp = round(float(np.mean(amps)), 6) if amps else 0.0
+
+        output.append({
+            "hour": h,
+            "drop_count": count if not insufficient else None,
+            "avg_amplitude": avg_amp if not insufficient else None,
+            "duration_sec": round(hourly_coverage_sec[h], 3),
+            "coverage_ratio": coverage_ratio,
+            "effective_threshold": hourly_thresholds[h],
+            "noise_floor": hourly_noise_floors[h],
+            "insufficient": insufficient,
+        })
+
+    # 印出每小時摘要
+    for h in range(24):
+        d = output[h]
+        if d["coverage_ratio"] > 0:
+            status = ""
+            if d["insufficient"]:
+                status = " [!] 不足"
+            count_str = str(d["drop_count"]) if d["drop_count"] is not None else "N/A"
+            print(f"    {h:02d}:00-{h+1:02d}:00 → {count_str} 滴 | "
+                  f"覆蓋={d['coverage_ratio']:.1%}{status}")
 
     return output
 
@@ -266,72 +351,11 @@ def parse_ntuas(folder_path, date_str):
 
 
 # ============================================================
-# 模組三：CODiS 解析
+# 模組三：統計分析
 # ============================================================
 
-def parse_codis(folder_path, date_str):
-    """解析 CODiS 資料夾，回傳每小時降雨量列表（索引 0-23）。
-    
-    CODiS CSV 中第一欄為 01-24，代表累積至該時刻的小時降雨量。
-    hour=01 → 00:00-01:00 → 統一索引 0
-    hour=04 → 03:00-04:00 → 統一索引 3
-    """
-    csv_path = os.path.join(folder_path, f"{date_str}.csv")
-    if not os.path.exists(csv_path):
-        csv_files = glob.glob(os.path.join(folder_path, "*.csv"))
-        if csv_files:
-            csv_path = csv_files[0]
-        else:
-            print(f"  [CODiS] 找不到資料檔案於 {folder_path}")
-            return [{"hour": h, "rainfall_mm": None} for h in range(24)]
-
-    print(f"  [CODiS] 讀取 {os.path.basename(csv_path)} ...")
-
-    hourly_data = {}
-    with open(csv_path, 'r', encoding='utf-8') as f:
-        reader = csv.reader(f)
-        next(reader)  # 跳過中文標題
-        next(reader)  # 跳過英文標題
-        for row in reader:
-            try:
-                raw_hour = int(row[0])
-                precip = row[10].strip()
-            except (IndexError, ValueError):
-                continue
-
-            if precip == 'T':
-                val = 0.05  # Trace: 微量 < 0.1mm
-            elif precip in ('/', '', '-', 'X', 'x'):
-                val = None
-            else:
-                try:
-                    val = float(precip)
-                except ValueError:
-                    val = None
-
-            # 轉為統一索引
-            unified_index = raw_hour - 1
-            if 0 <= unified_index <= 23:
-                hourly_data[unified_index] = val
-                label = 'T' if val == 0.05 else (f'{val:.1f} mm' if val is not None else 'N/A')
-                print(f"    {unified_index:02d}:00-{unified_index+1:02d}:00 → {label}")
-
-    output = []
-    for h in range(24):
-        output.append({
-            "hour": h,
-            "rainfall_mm": hourly_data.get(h, None)
-        })
-
-    return output
-
-
-# ============================================================
-# 模組四：統計分析
-# ============================================================
-
-def compute_statistics(rainsound_data, ntuas_data, codis_data):
-    """計算三源之間的相關性統計與校正曲線參數。
+def compute_statistics(rainsound_data, ntuas_data):
+    """計算 RainSound 與 NTUAS 之間的相關性統計與校正曲線參數。
     
     回傳:
         dict with keys: correlation, calibration, summary
@@ -342,42 +366,28 @@ def compute_statistics(rainsound_data, ntuas_data, codis_data):
         "summary": {},
     }
 
-    # 提取有效資料點（同時有 RainSound 與參考資料的時段，且覆蓋率足夠）
+    # 提取有效資料點（同時有 RainSound 與 NTUAS 的時段，且覆蓋率足夠）
     rs_counts = []
     ntuas_vals = []
-    codis_vals = []
-    ref_combined = []  # NTUAS 優先，CODiS 補充
+    ref_combined = []
 
     for i in range(24):
         rs = rainsound_data[i]
         ntu = ntuas_data[i]
-        cod = codis_data[i]
 
         rs_valid = (rs["drop_count"] is not None and not rs.get("insufficient", False))
         ntu_valid = (ntu["rainfall_mm"] is not None)
-        cod_valid = (cod["rainfall_mm"] is not None)
 
         if rs_valid and ntu_valid:
             rs_counts.append(rs["drop_count"])
             ntuas_vals.append(ntu["rainfall_mm"])
-
-        if rs_valid and cod_valid:
-            codis_vals.append(cod["rainfall_mm"])
-            if not ntu_valid:
-                # 只有 CODiS 有資料時，用於 combined
-                pass
-
-        # 合併參考值（NTUAS 優先）
-        ref_val = ntu["rainfall_mm"] if ntu_valid else (cod["rainfall_mm"] if cod_valid else None)
-        if rs_valid and ref_val is not None:
-            ref_combined.append((rs["drop_count"], ref_val))
+            ref_combined.append((rs["drop_count"], ntu["rainfall_mm"]))
 
     # --- Pearson / Spearman 相關性 ---
     if len(rs_counts) >= 3:
         rs_arr = np.array(rs_counts, dtype=float)
         ntu_arr = np.array(ntuas_vals, dtype=float)
         
-        # 避免全零情況
         if np.std(rs_arr) > 0 and np.std(ntu_arr) > 0:
             pearson_r, pearson_p = pearsonr(rs_arr, ntu_arr)
             spearman_r, spearman_p = spearmanr(rs_arr, ntu_arr)
@@ -388,51 +398,11 @@ def compute_statistics(rainsound_data, ntuas_data, codis_data):
                 "spearman_p": round(spearman_p, 6),
                 "n_pairs": len(rs_counts),
             }
-
-    if len(codis_vals) >= 3 and len(rs_counts) >= 3:
-        # 對齊的 CODiS 資料
-        rs_cod_pairs = []
-        for i in range(24):
-            rs = rainsound_data[i]
-            cod = codis_data[i]
-            rs_valid = (rs["drop_count"] is not None and not rs.get("insufficient", False))
-            cod_valid = (cod["rainfall_mm"] is not None)
-            if rs_valid and cod_valid:
-                rs_cod_pairs.append((rs["drop_count"], cod["rainfall_mm"]))
-        
-        if len(rs_cod_pairs) >= 3:
-            rs_arr2 = np.array([p[0] for p in rs_cod_pairs], dtype=float)
-            cod_arr = np.array([p[1] for p in rs_cod_pairs], dtype=float)
-            if np.std(rs_arr2) > 0 and np.std(cod_arr) > 0:
-                pearson_r, pearson_p = pearsonr(rs_arr2, cod_arr)
-                spearman_r, spearman_p = spearmanr(rs_arr2, cod_arr)
-                stats["correlation"]["rs_vs_codis"] = {
-                    "pearson_r": round(pearson_r, 4),
-                    "pearson_p": round(pearson_p, 6),
-                    "spearman_r": round(spearman_r, 4),
-                    "spearman_p": round(spearman_p, 6),
-                    "n_pairs": len(rs_cod_pairs),
-                }
-
-    # NTUAS vs CODiS
-    ntu_cod_pairs = []
-    for i in range(24):
-        ntu = ntuas_data[i]
-        cod = codis_data[i]
-        if ntu["rainfall_mm"] is not None and cod["rainfall_mm"] is not None:
-            ntu_cod_pairs.append((ntu["rainfall_mm"], cod["rainfall_mm"]))
-    
-    if len(ntu_cod_pairs) >= 3:
-        ntu_arr = np.array([p[0] for p in ntu_cod_pairs], dtype=float)
-        cod_arr = np.array([p[1] for p in ntu_cod_pairs], dtype=float)
-        if np.std(ntu_arr) > 0 and np.std(cod_arr) > 0:
-            pearson_r, pearson_p = pearsonr(ntu_arr, cod_arr)
-            stats["correlation"]["ntuas_vs_codis"] = {
-                "pearson_r": round(pearson_r, 4),
-                "pearson_p": round(pearson_p, 6),
-                "spearman_r": round(spearmanr(ntu_arr, cod_arr)[0], 4),
-                "spearman_p": round(spearmanr(ntu_arr, cod_arr)[1], 6),
-                "n_pairs": len(ntu_cod_pairs),
+        else:
+            # 有足夠資料對，但所有數值相同（例如全天無雨），無法計算相關係數
+            stats["correlation"]["rs_vs_ntuas"] = {
+                "no_variance": True,
+                "n_pairs": len(rs_counts),
             }
 
     # --- 校正曲線（線性迴歸: drop_count → mm） ---
@@ -473,7 +443,7 @@ def compute_statistics(rainsound_data, ntuas_data, codis_data):
 # HTML 報告產生器
 # ============================================================
 
-def generate_html_report(date_str, rainsound_data, ntuas_data, codis_data, stats, output_path):
+def generate_html_report(date_str, rainsound_data, ntuas_data, stats, output_path):
     """產生互動式 HTML 報告（含相關性分析、校正曲線、覆蓋率標記）。"""
 
     # 準備圖表資料 — 統一 0-23
@@ -482,7 +452,6 @@ def generate_html_report(date_str, rainsound_data, ntuas_data, codis_data, stats
     rs_coverage = [d.get("coverage_ratio", 0) for d in rainsound_data]
     rs_insufficient = [d.get("insufficient", True) for d in rainsound_data]
     ntuas_rain = [d["rainfall_mm"] for d in ntuas_data]
-    codis_rain = [d["rainfall_mm"] for d in codis_data]
 
     # 計算校正後的估計雨量
     calibration = stats.get("calibration", {})
@@ -502,8 +471,6 @@ def generate_html_report(date_str, rainsound_data, ntuas_data, codis_data, stats
     total_drops = sum(rs_valid) if rs_valid else 0
     ntuas_valid = [r for r in ntuas_rain if r is not None]
     total_ntuas = sum(ntuas_valid) if ntuas_valid else 0
-    codis_valid = [r for r in codis_rain if r is not None]
-    total_codis = sum(codis_valid) if codis_valid else 0
 
     # 格式化日期
     date_display = f"{date_str[:4]}/{date_str[4:6]}/{date_str[6:8]}"
@@ -511,8 +478,6 @@ def generate_html_report(date_str, rainsound_data, ntuas_data, codis_data, stats
     # 相關性文字
     corr = stats.get("correlation", {})
     corr_rs_ntu = corr.get("rs_vs_ntuas", {})
-    corr_rs_cod = corr.get("rs_vs_codis", {})
-    corr_ntu_cod = corr.get("ntuas_vs_codis", {})
 
     # JSON 資料嵌入
     chart_data = {
@@ -524,7 +489,6 @@ def generate_html_report(date_str, rainsound_data, ntuas_data, codis_data, stats
             "estimated_mm": rs_estimated_mm,
         },
         "ntuas": {"rainfall": ntuas_rain},
-        "codis": {"rainfall": codis_rain},
         "stats": stats,
     }
     data_json = json.dumps(chart_data, ensure_ascii=False)
@@ -535,6 +499,11 @@ def generate_html_report(date_str, rainsound_data, ntuas_data, codis_data, stats
             return f'''<div class="stat-card">
                 <div class="value" style="color:{color}">N/A</div>
                 <div class="label">{title}<br>資料不足</div>
+            </div>'''
+        if data.get("no_variance"):
+            return f'''<div class="stat-card">
+                <div class="value" style="color:{color}">—</div>
+                <div class="label">{title}<br>數值無變異（n={data.get("n_pairs", 0)}）</div>
             </div>'''
         r = data.get("pearson_r", 0)
         p = data.get("pearson_p", 1)
@@ -648,7 +617,6 @@ def generate_html_report(date_str, rainsound_data, ntuas_data, codis_data, stats
         }}
         .tag-rs {{ background: rgba(255,112,67,0.2); color: #FF7043; }}
         .tag-ntu {{ background: rgba(76,175,80,0.2); color: #4CAF50; }}
-        .tag-codis {{ background: rgba(33,150,243,0.2); color: #2196F3; }}
         .calibration-box {{
             background: rgba(255,255,255,0.05);
             border: 1px solid rgba(255,193,7,0.3);
@@ -674,7 +642,6 @@ def generate_html_report(date_str, rainsound_data, ntuas_data, codis_data, stats
         有效時段：{stats['summary']['valid_hours']}/24 小時 ({stats['summary']['coverage_pct']}%) ｜
         <span class="source-tag tag-rs">RainSound</span>
         <span class="source-tag tag-ntu">NTUAS</span>
-        <span class="source-tag tag-codis">CODiS</span>
     </p>
 
     <!-- 降雨量統計 -->
@@ -689,10 +656,6 @@ def generate_html_report(date_str, rainsound_data, ntuas_data, codis_data, stats
             <div class="label">NTUAS 總降水量</div>
         </div>
         <div class="stat-card">
-            <div class="value">{total_codis:.1f} mm</div>
-            <div class="label">CODiS 總降水量</div>
-        </div>
-        <div class="stat-card">
             <div class="value">{max(rs_valid) if rs_valid else 0:,}</div>
             <div class="label">RainSound 最大時雨滴數</div>
         </div>
@@ -700,18 +663,12 @@ def generate_html_report(date_str, rainsound_data, ntuas_data, codis_data, stats
             <div class="value">{max(ntuas_valid) if ntuas_valid else 0:.1f} mm</div>
             <div class="label">NTUAS 最大時雨量</div>
         </div>
-        <div class="stat-card">
-            <div class="value">{max(codis_valid) if codis_valid else 0:.1f} mm</div>
-            <div class="label">CODiS 最大時雨量</div>
-        </div>
     </div>
 
     <!-- 相關性統計 -->
     <div class="section-title">相關性分析（Pearson r）</div>
     <div class="stats-grid">
         {corr_card("RainSound vs NTUAS", corr_rs_ntu, "#FF7043")}
-        {corr_card("RainSound vs CODiS", corr_rs_cod, "#2196F3")}
-        {corr_card("NTUAS vs CODiS", corr_ntu_cod, "#4CAF50")}
     </div>
 
     <!-- 校正曲線 -->
@@ -749,11 +706,6 @@ def generate_html_report(date_str, rainsound_data, ntuas_data, codis_data, stats
         <div id="chart-ntuas" class="chart-container"></div>
     </div>
 
-    <div class="chart-section">
-        <h2>🏛️ CODiS 中央氣象局 - 逐時降水量</h2>
-        <div id="chart-codis" class="chart-container"></div>
-    </div>
-
     <!-- 數據表格 -->
     <div class="chart-section">
         <h2>📋 逐時數據一覽表</h2>
@@ -765,7 +717,6 @@ def generate_html_report(date_str, rainsound_data, ntuas_data, codis_data, stats
                     <th>覆蓋率</th>
                     <th>估計雨量（mm）</th>
                     <th>NTUAS（mm）</th>
-                    <th>CODiS（mm）</th>
                 </tr>
             </thead>
             <tbody id="data-table"></tbody>
@@ -830,17 +781,6 @@ function renderCombined() {{
         marker: {{ size: 7 }},
         connectgaps: true
     }};
-    const traceCODiS = {{
-        x: shortLabels,
-        y: data.codis.rainfall,
-        type: 'scatter',
-        mode: 'lines+markers',
-        name: 'CODiS（mm）',
-        line: {{ color: '#2196F3', width: 2.5 }},
-        marker: {{ size: 7, symbol: 'square' }},
-        connectgaps: true
-    }};
-
     const layout = {{
         ...darkLayout,
         height: 480,
@@ -850,7 +790,7 @@ function renderCombined() {{
         barmode: 'overlay'
     }};
 
-    Plotly.newPlot('chart-combined', [traceRS, traceEst, traceNTU, traceCODiS], layout, config);
+    Plotly.newPlot('chart-combined', [traceRS, traceEst, traceNTU], layout, config);
 }}
 
 // === 校正散佈圖 ===
@@ -860,35 +800,20 @@ function renderScatter() {{
         const c = data.rainsound.counts[i];
         const insuf = data.rainsound.insufficient[i];
         const ntu = data.ntuas.rainfall[i];
-        const cod = data.codis.rainfall[i];
         if (c !== null && !insuf) {{
-            if (ntu !== null) pairs.push({{x: c, y: ntu, src: 'NTUAS'}});
-            if (cod !== null) pairs.push({{x: c, y: cod, src: 'CODiS'}});
+            if (ntu !== null) pairs.push({{x: c, y: ntu}});
         }}
     }}
     
-    const ntuPairs = pairs.filter(p => p.src === 'NTUAS');
-    const codPairs = pairs.filter(p => p.src === 'CODiS');
-    
     const traces = [];
-    if (ntuPairs.length > 0) {{
+    if (pairs.length > 0) {{
         traces.push({{
-            x: ntuPairs.map(p => p.x),
-            y: ntuPairs.map(p => p.y),
+            x: pairs.map(p => p.x),
+            y: pairs.map(p => p.y),
             type: 'scatter',
             mode: 'markers',
             name: 'vs NTUAS',
             marker: {{ color: '#4CAF50', size: 10, opacity: 0.7 }}
-        }});
-    }}
-    if (codPairs.length > 0) {{
-        traces.push({{
-            x: codPairs.map(p => p.x),
-            y: codPairs.map(p => p.y),
-            type: 'scatter',
-            mode: 'markers',
-            name: 'vs CODiS',
-            marker: {{ color: '#2196F3', size: 10, symbol: 'square', opacity: 0.7 }}
         }});
     }}
     
@@ -978,28 +903,6 @@ function renderNTUAS() {{
     Plotly.newPlot('chart-ntuas', [trace], layout, config);
 }}
 
-// === CODiS 圖 ===
-function renderCODiS() {{
-    const trace = {{
-        x: shortLabels,
-        y: data.codis.rainfall,
-        type: 'scatter',
-        mode: 'lines+markers',
-        fill: 'tozeroy',
-        line: {{ color: '#2196F3', width: 2 }},
-        fillcolor: 'rgba(33,150,243,0.2)',
-        connectgaps: true,
-        name: '降水量'
-    }};
-    const layout = {{
-        ...darkLayout,
-        height: 300,
-        xaxis: {{ ...darkLayout.xaxis, title: '時間' }},
-        yaxis: {{ ...darkLayout.yaxis, title: '降水量（mm）' }},
-    }};
-    Plotly.newPlot('chart-codis', [trace], layout, config);
-}}
-
 // === 數據表格 ===
 function renderTable() {{
     const tbody = document.getElementById('data-table');
@@ -1010,7 +913,6 @@ function renderTable() {{
         const cov = data.rainsound.coverage[i];
         const est = data.rainsound.estimated_mm[i];
         const ntu = data.ntuas.rainfall[i];
-        const codis = data.codis.rainfall[i];
 
         const tr = document.createElement('tr');
         if (insuf) tr.classList.add('insufficient');
@@ -1020,7 +922,6 @@ function renderTable() {{
         const covStr = (cov * 100).toFixed(0) + '%';
         const estStr = est !== null ? est.toFixed(2) : '—';
         const ntuStr = ntu !== null ? ntu.toFixed(1) : '—';
-        const codisStr = codis !== null ? (codis === 0.05 ? 'T' : codis.toFixed(1)) : '—';
 
         tr.innerHTML = `
             <td>${{timeStr}}</td>
@@ -1028,7 +929,6 @@ function renderTable() {{
             <td>${{covStr}}</td>
             <td>${{estStr}}</td>
             <td>${{ntuStr}}</td>
-            <td>${{codisStr}}</td>
         `;
         tbody.appendChild(tr);
     }}
@@ -1039,7 +939,6 @@ renderCombined();
 renderScatter();
 renderRainSound();
 renderNTUAS();
-renderCODiS();
 renderTable();
 </script>
 </body>
@@ -1063,8 +962,8 @@ def main():
         help='日期資料夾路徑（格式為 YYYYMMDD/）'
     )
     parser.add_argument(
-        '--threshold', type=float, default=0.05,
-        help='波峰偵測基礎閾值（預設 0.05，自適應模式下為下限）'
+        '--threshold', type=float, default=0.015,
+        help='波峰偵測基礎閾值（預設 0.015，自適應模式下為下限）'
     )
     parser.add_argument(
         '--min-distance', type=float, default=5,
@@ -1097,10 +996,9 @@ def main():
     # 確認子資料夾
     rainsound_folder = os.path.join(folder, "RainSound")
     ntuas_folder = os.path.join(folder, "NTUAS")
-    codis_folder = os.path.join(folder, "CODIS")
 
     # === 解析 RainSound ===
-    print(f"\n[1/4] RainSound 聲學雨量計")
+    print(f"\n[1/3] RainSound 聲學雨量計")
     if os.path.isdir(rainsound_folder):
         rainsound_data = parse_rainsound(rainsound_folder, date_str,
                                          height_threshold=args.threshold,
@@ -1114,37 +1012,26 @@ def main():
         } for h in range(24)]
 
     # === 解析 NTUAS ===
-    print(f"\n[2/4] NTUAS 台大大氣觀測站")
+    print(f"\n[2/3] NTUAS 台大大氣觀測站")
     if os.path.isdir(ntuas_folder):
         ntuas_data = parse_ntuas(ntuas_folder, date_str)
     else:
         print(f"  [!] 資料夾不存在：{ntuas_folder}")
         ntuas_data = [{"hour": h, "rainfall_mm": None} for h in range(24)]
 
-    # === 解析 CODiS ===
-    print(f"\n[3/4] CODiS 中央氣象局")
-    if os.path.isdir(codis_folder):
-        codis_data = parse_codis(codis_folder, date_str)
-    else:
-        print(f"  [!] 資料夾不存在：{codis_folder}")
-
     # === 統計分析 ===
-    print(f"\n[4/4] 統計分析")
-    stats = compute_statistics(rainsound_data, ntuas_data, codis_data)
+    print(f"\n[3/3] 統計分析")
+    stats = compute_statistics(rainsound_data, ntuas_data)
     
     # 印出相關性結果
     corr = stats.get("correlation", {})
     if "rs_vs_ntuas" in corr:
         c = corr["rs_vs_ntuas"]
-        print(f"  RainSound vs NTUAS: Pearson r={c['pearson_r']:.4f} (p={c['pearson_p']:.4f}), "
-              f"Spearman rho={c['spearman_r']:.4f}")
-    if "rs_vs_codis" in corr:
-        c = corr["rs_vs_codis"]
-        print(f"  RainSound vs CODiS: Pearson r={c['pearson_r']:.4f} (p={c['pearson_p']:.4f}), "
-              f"Spearman rho={c['spearman_r']:.4f}")
-    if "ntuas_vs_codis" in corr:
-        c = corr["ntuas_vs_codis"]
-        print(f"  NTUAS vs CODiS:     Pearson r={c['pearson_r']:.4f} (p={c['pearson_p']:.4f})")
+        if c.get("no_variance"):
+            print(f"  RainSound vs NTUAS: 數值無變異（n={c['n_pairs']}），無法計算相關係數")
+        else:
+            print(f"  RainSound vs NTUAS: Pearson r={c['pearson_r']:.4f} (p={c['pearson_p']:.4f}), "
+                  f"Spearman rho={c['spearman_r']:.4f}")
     
     cal = stats.get("calibration", {})
     if cal.get("slope") is not None:
@@ -1165,11 +1052,6 @@ def main():
         json.dump(ntuas_data, f, ensure_ascii=False, indent=2)
     print(f"  OK {ntu_json_path}")
 
-    codis_json_path = os.path.join(folder, "codis.json")
-    with open(codis_json_path, 'w', encoding='utf-8') as f:
-        json.dump(codis_data, f, ensure_ascii=False, indent=2)
-    print(f"  OK {codis_json_path}")
-
     stats_json_path = os.path.join(folder, "stats.json")
     with open(stats_json_path, 'w', encoding='utf-8') as f:
         json.dump(stats, f, ensure_ascii=False, indent=2)
@@ -1178,7 +1060,7 @@ def main():
     # === 產生 HTML 報告 ===
     print(f"\n[輸出] 產生 HTML 報告...")
     html_path = os.path.join(folder, "report.html")
-    generate_html_report(date_str, rainsound_data, ntuas_data, codis_data, stats, html_path)
+    generate_html_report(date_str, rainsound_data, ntuas_data, stats, html_path)
     print(f"  OK {html_path}")
 
     print(f"\n{'='*43}")
